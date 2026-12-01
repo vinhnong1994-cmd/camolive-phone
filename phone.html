@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>CamoLive Phone Camera</title>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <style>
+    body { margin: 0; background: #000; color: #fff; font-family: system-ui, sans-serif; height: 100vh; overflow: hidden; }
+    video { width: 100%; height: 100%; object-fit: cover; }
+    .hud {
+      position: fixed; bottom: 20px; left: 16px; right: 16px;
+      background: rgba(15,23,42,0.78); padding: 14px; border-radius: 12px; text-align: center;
+    }
+    button {
+      width: 100%; padding: 12px; border: none; border-radius: 8px;
+      background: #2563eb; color: #fff; font-size: 16px; font-weight: 700; margin-top: 8px;
+    }
+    .status { font-size: 13px; color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <video id="localVideo" autoplay playsinline muted></video>
+  <div class="hud">
+    <div id="status" class="status">Sẵn sàng kết nối với máy tính...</div>
+    <button id="btnConnect">BẮT ĐẦU PHÁT CAMERA</button>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const pcPeerId = params.get("peer");
+    const localVideo = document.getElementById("localVideo");
+    const statusEl = document.getElementById("status");
+    const btnConnect = document.getElementById("btnConnect");
+
+    let currentStream = null;
+    let activeCall = null;
+    let dataConn = null;
+    let peer = null;
+
+    async function getCameraStream(constraints = {}) {
+      const videoOpts = {
+        width: { ideal: constraints.width || 1080 },
+        height: { ideal: constraints.height || 1920 },
+        frameRate: { ideal: 30 }
+      };
+
+      if (constraints.deviceId) {
+        videoOpts.deviceId = { exact: constraints.deviceId };
+      } else {
+        videoOpts.facingMode = constraints.facingMode || "environment";
+      }
+
+      return navigator.mediaDevices.getUserMedia({ video: videoOpts, audio: true });
+    }
+
+    async function sendDeviceInfo() {
+      if (!dataConn || !dataConn.open) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const cameras = devices
+        .filter((d) => d.kind === "videoinput")
+        .map((d) => ({ deviceId: d.deviceId, label: d.label }));
+
+      let batteryLevel = null;
+      if (navigator.getBattery) {
+        try {
+          const b = await navigator.getBattery();
+          batteryLevel = b.level;
+        } catch {}
+      }
+      dataConn.send({ type: "deviceInfo", cameras, battery: batteryLevel });
+    }
+
+    async function replaceVideoTrack(newStream) {
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (currentStream) {
+        currentStream.getVideoTracks().forEach((t) => t.stop());
+      }
+      currentStream = newStream;
+      localVideo.srcObject = newStream;
+
+      if (activeCall && activeCall.peerConnection) {
+        const sender = activeCall.peerConnection.getSenders().find((s) => s.track && s.track.kind === "video");
+        if (sender) await sender.replaceTrack(newVideoTrack);
+      }
+    }
+
+    async function handlePcCommand(cmd) {
+      const track = currentStream?.getVideoTracks()[0];
+      if (!track) return;
+
+      try {
+        if (cmd.type === "switchCamera") {
+          const isFacing = cmd.value === "user" || cmd.value === "environment";
+          const newStream = await getCameraStream(isFacing ? { facingMode: cmd.value } : { deviceId: cmd.value });
+          await replaceVideoTrack(newStream);
+        }
+        else if (cmd.type === "setResolution") {
+          const newStream = await getCameraStream({ width: cmd.width, height: cmd.height });
+          await replaceVideoTrack(newStream);
+        }
+        else if (cmd.type === "setTorch") {
+          await track.applyConstraints({ advanced: [{ torch: Boolean(cmd.enabled) }] });
+        }
+        else if (cmd.type === "setFocus") {
+          const caps = track.getCapabilities ? track.getCapabilities() : {};
+          if (cmd.mode === "continuous") {
+            await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+          } else if (caps.focusDistance) {
+            const min = caps.focusDistance.min || 0;
+            const max = caps.focusDistance.max || 1;
+            const dist = min + (max - min) * (cmd.distance ?? 0.5);
+            await track.applyConstraints({ advanced: [{ focusMode: "manual", focusDistance: dist }] });
+          }
+        }
+      } catch (err) {
+        statusEl.textContent = "Thiết bị không hỗ trợ lệnh: " + cmd.type;
+      }
+    }
+
+    btnConnect.addEventListener("click", async () => {
+      if (!pcPeerId) {
+        statusEl.textContent = "Thiếu mã phòng (?peer=...). Hãy quét lại mã QR từ PC.";
+        return;
+      }
+
+      btnConnect.disabled = true;
+      statusEl.textContent = "Đang mở Camera...";
+
+      try {
+        currentStream = await getCameraStream();
+        localVideo.srcObject = currentStream;
+
+        // Giữ màn hình điện thoại không tự tắt khi livestream
+        if ("wakeLock" in navigator) {
+          navigator.wakeLock.request("screen").catch(() => {});
+        }
+
+        statusEl.textContent = "Đang kết nối tới PC Studio...";
+        peer = new Peer();
+
+        peer.on("open", () => {
+          dataConn = peer.connect(pcPeerId);
+          dataConn.on("open", () => {
+            statusEl.textContent = "ĐANG PHÁT TRỰC TIẾP TỚI PC";
+            btnConnect.style.display = "none";
+            sendDeviceInfo();
+          });
+          dataConn.on("data", handlePcCommand);
+
+          activeCall = peer.call(pcPeerId, currentStream);
+        });
+      } catch (e) {
+        statusEl.textContent = "Lỗi camera: " + e.message;
+        btnConnect.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
